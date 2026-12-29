@@ -2,19 +2,20 @@ const DB_NAME = "moments-journal";
 const DB_VERSION = 2;
 const STORES = ["entries", "photos", "goals", "letters", "albums", "milestones"];
 let dbPromise;
-import { get, set, remove as firebaseRemove, ref, onValue, off } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+import { get, set, ref, onValue, off } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 import { database } from "./firebase.js";
 import { getCurrentUser } from "./auth.js";
 
 const CLOUD_PATHS={entries:"journals",photos:"photos",goals:"goals",letters:"letters",albums:"albums",milestones:"milestones"};
-const PENDING_KEY="moments-firebase-pending";
-let pendingQueue=readPendingQueue();
+const dirtyStores=new Set();
+const baselineStores=new Map();
 let cloudPending=false;
 
-function readPendingQueue(){try{return JSON.parse(localStorage.getItem(PENDING_KEY)||"[]");}catch{return[];}}
-function savePendingQueue(){try{localStorage.setItem(PENDING_KEY,JSON.stringify(pendingQueue));}catch{}}
-function cloudAvailable(){return navigator.onLine && !!getCurrentUser();}
-export function isCloudPending(){return cloudPending || pendingQueue.length>0;}
+export function markStoreDirty(store){if(STORES.includes(store)||store==="preferences"){dirtyStores.add(store);cloudPending=true;}}
+export function clearDirtyStores(){dirtyStores.clear();cloudPending=false;}
+export function hasDirtyChanges(){return dirtyStores.size>0 || cloudPending;}
+export function getDirtyStores(){return [...dirtyStores];}
+export function isCloudPending(){return cloudPending || dirtyStores.size>0;}
 export function isCloudConnected(){return navigator.onLine && !!getCurrentUser();}
 
 async function blobToDataUrl(blob){
@@ -99,19 +100,6 @@ export async function getLocalAll(store){
 }
 
 export async function getAll(store) {
-  const user=getCurrentUser();
-  if(user){
-    try{
-      const snapshot=await get(ref(database,`${CLOUD_PATHS[store]}/${user.uid}`));
-      const values=snapshot.exists()?Object.values(snapshot.val()||{}):[];
-      const normalized=await Promise.all(values.map(item=>normalizeCloud(store,item)));
-      const db=await openDatabase();
-      await new Promise((resolve,reject)=>{const tx=db.transaction(store,"readwrite"),objectStore=tx.objectStore(store);objectStore.clear();for(const item of normalized)objectStore.put(item);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
-      return normalized;
-    }catch(error){
-      cloudPending=true;
-    }
-  }
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
     const req = db.transaction(store, "readonly").objectStore(store).getAll();
@@ -136,22 +124,7 @@ export async function put(store, value) {
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
-  const user=getCurrentUser();
-  if(!user)return value;
-  try{
-    let cloudValue=value;
-    if(store==="photos"){
-      const blobUrl=await blobToDataUrl(value.blob);
-      const thumbnailUrl=await blobToDataUrl(value.thumbnailBlob);
-      cloudValue={...value,blob:blobUrl,thumbnailBlob:thumbnailUrl};
-    }
-    await set(ref(database,`${CLOUD_PATHS[store]}/${user.uid}/${value.id}`),cleanForCloud(store,cloudValue));
-    cloudPending=false;
-  }catch(error){
-    cloudPending=true;
-    pendingQueue.push({operation:"put",store,valueId:value.id,cloudValue:await serializePendingRecord(store,value)});
-    savePendingQueue();
-  }
+  markStoreDirty(store);
   return value;
 }
 export async function remove(store, id) {
@@ -162,15 +135,7 @@ export async function remove(store, id) {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
-  const user=getCurrentUser();
-  if(!user)return;
-  try{
-    await firebaseRemove(ref(database,`${CLOUD_PATHS[store]}/${user.uid}/${id}`));
-  }catch(error){
-    cloudPending=true;
-    pendingQueue.push({operation:"remove",store,valueId:id});
-    savePendingQueue();
-  }
+  markStoreDirty(store);
 }
 export async function removeEntryWithPhotos(id, photoIds=[]) {
   const db = await openDatabase();
@@ -204,7 +169,7 @@ export async function removeEntryWithPhotos(id, photoIds=[]) {
     };
     entriesRequest.onerror = () => reject(entriesRequest.error);
     milestonesRequest.onerror = () => reject(milestonesRequest.error);
-    tx.oncomplete = async () => {await syncAllStores().catch(()=>{});resolve();};
+    tx.oncomplete = () => {markStoreDirty("entries");markStoreDirty("photos");markStoreDirty("milestones");resolve();};
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
@@ -238,7 +203,7 @@ export async function removePhotoAndReferences(id) {
     };
     entriesRequest.onerror = () => reject(entriesRequest.error);
     milestonesRequest.onerror = () => reject(milestonesRequest.error);
-    tx.oncomplete = async () => {await syncAllStores().catch(()=>{});resolve();};
+    tx.oncomplete = () => {markStoreDirty("photos");markStoreDirty("entries");markStoreDirty("milestones");resolve();};
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
@@ -258,7 +223,7 @@ export async function removeAlbumAndReassignPhotos(id) {
       albums.delete(id);
     };
     request.onerror = () => reject(request.error);
-    tx.oncomplete = async () => {await syncAllStores().catch(()=>{});resolve();};
+    tx.oncomplete = () => {markStoreDirty("albums");markStoreDirty("photos");resolve();};
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
@@ -278,15 +243,7 @@ export async function replaceAll(data) {
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
-  const user=getCurrentUser();
-  if(!user)return;
-  for(const name of STORES){
-    const cloudObject=Object.fromEntries(await Promise.all(contents[name].map(async item=>{
-      if(name==="photos")return [item.id,await serializePendingRecord(name,item)];
-      return [item.id,item];
-    })));
-    await set(ref(database,`${CLOUD_PATHS[name]}/${user.uid}`),cloudObject);
-  }
+  STORES.forEach(markStoreDirty);
 }
 export async function exportAll() {
   const result = {};
@@ -314,18 +271,6 @@ export async function exportAll() {
   return { app: "MOMENTS", version: 2, exportedAt: new Date().toISOString(), data: result };
 }
 
-async function syncAllStores(){
-  const user=getCurrentUser();
-  if(!user)return;
-  for(const store of STORES){
-    const values=await getLocalAll(store);
-    const cloudObject=Object.fromEntries(await Promise.all(values.map(async item=>{
-      return [item.id,store==="photos"?await serializePendingRecord(store,item):item];
-    })));
-    await set(ref(database,`${CLOUD_PATHS[store]}/${user.uid}`),cloudObject);
-  }
-}
-
 async function serializePendingRecord(store,value){
   if(store==="photos"){
     return {...value,blob:await blobToDataUrl(value.blob),thumbnailBlob:await blobToDataUrl(value.thumbnailBlob)};
@@ -333,46 +278,74 @@ async function serializePendingRecord(store,value){
   return value;
 }
 
-export async function flushPendingQueue(){
-  const user=getCurrentUser();
-  if(!user || !navigator.onLine || !pendingQueue.length)return;
-  const remaining=[];
-  for(const operation of pendingQueue){
-    try{
-      if(operation.operation==="put"){
-        await set(ref(database,`${CLOUD_PATHS[operation.store]}/${user.uid}/${operation.valueId}`),operation.cloudValue);
-      }else if(operation.operation==="remove"){
-        await firebaseRemove(ref(database,`${CLOUD_PATHS[operation.store]}/${user.uid}/${operation.valueId}`));
-      }
-    }catch(error){
-      remaining.push(operation);
-    }
-  }
-  pendingQueue=remaining;
-  savePendingQueue();
-  cloudPending=pendingQueue.length>0;
-}
-
 export function subscribeStore(store,callback){
   const user=getCurrentUser();
   if(!user) return ()=>{};
   const storeRef=ref(database,`${CLOUD_PATHS[store]}/${user.uid}`);
-  const listener=snapshot=>{
+  const listener=async snapshot=>{
     const values=snapshot.exists()?Object.values(snapshot.val()||{}):[];
-    Promise.all(values.map(item=>normalizeCloud(store,item))).then(callback).catch(()=>callback([]));
+    const normalized=await Promise.all(values.map(item=>normalizeCloud(store,item)));
+    if(!dirtyStores.has(store)){
+      baselineStores.set(store,JSON.stringify(normalized));
+      const db=await openDatabase();
+      await new Promise((resolve,reject)=>{const tx=db.transaction(store,"readwrite"),objectStore=tx.objectStore(store);objectStore.clear();for(const item of normalized)objectStore.put(item);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
+    }
+    await callback(normalized);
   };
   onValue(storeRef,listener);
   return ()=>off(storeRef,"value",listener);
 }
 
 export async function savePreference(key,value){
+  const current=key==="theme"?localStorage.getItem("moments-theme"):key==="language"?localStorage.getItem("moments-language"):key==="writingPreferences"?localStorage.getItem("moments-preferences"):null;
+  const next=key==="writingPreferences"?JSON.stringify(value):String(value);
+  if(current!==next)markStoreDirty("preferences");
+}
+
+export async function saveAllStores(){
   const user=getCurrentUser();
-  if(!user)return;
-  try{
-    await set(ref(database,`preferences/${user.uid}/${key}`),value);
-  }catch(error){
-    cloudPending=true;
+  if(!user) throw new Error("Please sign in before saving.");
+  if(!navigator.onLine) throw new Error("No network connection. Your changes are still available locally.");
+  if(!dirtyStores.size) return {saved:[],conflict:false};
+
+  const conflicts=[];
+  for(const store of [...dirtyStores].filter(item=>STORES.includes(item))){
+    const storeRef=ref(database,`${CLOUD_PATHS[store]}/${user.uid}`);
+    const snapshot=await get(storeRef);
+    const values=snapshot.exists()?Object.values(snapshot.val()||{}):[];
+    const normalized=await Promise.all(values.map(item=>normalizeCloud(store,item)));
+    const remote=JSON.stringify(normalized);
+    const baseline=baselineStores.get(store);
+    if(baseline!==undefined && remote!==baseline) conflicts.push(store);
   }
+  if(conflicts.length){
+    throw new Error(`Cloud data changed on another device (${conflicts.join(", ")}). Review the conflict before saving.`);
+  }
+
+  const saved=[];
+  for(const store of [...dirtyStores].filter(item=>STORES.includes(item))){
+    const values=await getLocalAll(store);
+    const cloudObject=Object.fromEntries(await Promise.all(values.map(async item=>{
+      return [item.id,store==="photos"?await serializePendingRecord(store,item):item];
+    })));
+    await set(ref(database,`${CLOUD_PATHS[store]}/${user.uid}`),cloudObject);
+    const savedSnapshot=await get(ref(database,`${CLOUD_PATHS[store]}/${user.uid}`));
+    const savedValues=savedSnapshot.exists()?Object.values(savedSnapshot.val()||{}):[];
+    const savedNormalized=await Promise.all(savedValues.map(item=>normalizeCloud(store,item)));
+    baselineStores.set(store,JSON.stringify(savedNormalized));
+    saved.push(store);
+  }
+  if(dirtyStores.has("preferences")){
+    await set(ref(database,`preferences/${user.uid}`),{
+      theme:localStorage.getItem("moments-theme")||"pink",
+      language:localStorage.getItem("moments-language")||"vi",
+      writingPreferences:JSON.parse(localStorage.getItem("moments-preferences")||"null")
+    });
+    saved.push("preferences");
+  }
+  dirtyStores.clear();
+  cloudPending=false;
+  return {saved,conflict:false};
 }
 
 export async function getPreferencesCloud(){
