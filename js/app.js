@@ -9,8 +9,7 @@ import { allMilestones, saveMilestone, deleteMilestone } from "./timeline.js";
 import { getTheme, setTheme, getPreferences, setPreferences, exportPreferences, restorePreferences } from "./settings.js";
 import { getLanguage, setLanguage, locale, localizeDOM, t, translateText } from "./i18n.js";
 import { initializeAuth, observeAuth, login, register, logout, getCurrentUser } from "./auth.js";
-import { migrateLocalData } from "./migration.js";
-import { getPreferencesCloud, savePreference, subscribeStore, flushPendingQueue, isCloudPending, isCloudConnected } from "./database.js";
+import { getPreferencesCloud, subscribeStore, saveAllStores, hasDirtyChanges } from "./database.js";
 
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const pageContent=$("#pageContent"); let currentPage="dashboard", entries=[], photos=[], goals=[], letters=[], albums=[], milestones=[], selectedEntry=null, calendarDate=new Date(), selectedMoodMonth="", selectedInsightYear="", selectedEntryIds=new Set(), saveTimer=null, editorDirty=false, editorRevision=0, saveQueue=Promise.resolve(), photoUrls=[];
@@ -62,6 +61,7 @@ function render(){
   localizeDOM(document.body);
   if(currentPage==="dashboard"&&!getPreferences().dailyPrompt)pageContent.querySelector(".daily-prompt")?.closest(".card")?.remove();
   bindPage();
+  updateManualSaveButton();
 }
 function dashboardView(){
  const d=new Date(),todayDate=todayISO(),todayKey=todayDate.slice(5),stats=streaks(entries),recent=entries.slice(0,4),todayEntries=entries.filter(e=>e.date===todayDate),today=todayEntries.length,monthEntries=entries.filter(e=>e.date.startsWith(todayDate.slice(0,7))),onThisDayCount=entries.filter(e=>e.date.slice(5)===todayKey&&e.date.slice(0,4)<todayDate.slice(0,4)).length+photos.filter(p=>p.date?.slice(5)===todayKey&&p.date.slice(0,4)<todayDate.slice(0,4)).length,memory=photos.find(p=>p.date===todayDate)||photos[0],prompt=t(REFLECTIONS[d.getDate()%REFLECTIONS.length][1]),memoryImage=memory?URL.createObjectURL(memory.thumbnailBlob||memory.blob):"";
@@ -194,10 +194,10 @@ async function navigate(page){if($("#entryContent")&&editorDirty&&!await flushEd
 async function openEditor(id=null,date=null){if($("#entryContent")&&editorDirty&&!await flushEditor())return;let e=id?entries.find(x=>x.id===id):{date:date||todayISO()};if(id&&!e)return;photoUrls.forEach(url=>URL.revokeObjectURL(url));photoUrls=[];pageContent.innerHTML=editorView(e);enhanceEditor(e);$("#pageName").dataset.i18n="nav.journal";$("#pageName").textContent=t("nav.journal");currentPage="journal";$$(".nav-item[data-page]").forEach(b=>b.classList.toggle("active",b.dataset.page==="journal"));localizeDOM(pageContent);bindPage();$("#entryTitle").focus();}
 function getEditorData(){const old=selectedEntry||{};return{id:old.id,date:$("#entryDate").value,title:$("#entryTitle").value,content:sanitizeRichHtml($("#entryContent").innerHTML),mood:$("[data-mood].selected")?.dataset.mood||"",category:$("#entryCategory").value,tags:$("#entryTags").value.split(",").map(x=>x.trim()).filter(Boolean),favorite:$("#entryFavorite").checked,photoIds:old.photoIds||[],reflection:Object.fromEntries(REFLECTIONS.map(([id])=>[id,$(`[data-reflection="${id}"]`).value.trim()])),status:old.status||"draft",createdAt:old.createdAt};}
 function hasEditorContent(data){return!!(data.title.trim()||plainText(data.content).trim()||data.mood||data.tags.length||data.photoIds.length||Object.values(data.reflection).some(Boolean));}
-function scheduleAutoSave(){editorDirty=true;editorRevision++;const status=$("#saveStatus");if(status)status.textContent=t("journal.unsaved");clearTimeout(saveTimer);saveTimer=setTimeout(async()=>{if(!$("#entryTitle"))return;const data=getEditorData();if(!hasEditorContent(data)){editorDirty=false;if(status)status.textContent=t("journal.notSaved");return;}try{if(status)status.textContent=t("journal.saving");await persistEditor();if(status)status.textContent=isCloudPending?"Đang chờ đồng bộ":t("journal.savedJustNow");}catch(e){if(status)status.textContent=t("journal.saveFailed");toast("Could not save. Please try again.");}},900);}
-async function flushEditor(){clearTimeout(saveTimer);if(!editorDirty)return true;const data=getEditorData();if(!hasEditorContent(data)){editorDirty=false;return true;}if(!data.date){toast("Please choose a date before leaving this entry.");return false;}try{const status=$("#saveStatus");if(status)status.textContent=t("journal.saving");await persistEditor();if(status)status.textContent=t("journal.savedJustNow");return true;}catch(e){toast("Could not save your changes. Please try again.");return false;}}
+function scheduleAutoSave(){editorDirty=true;editorRevision++;const status=$("#saveStatus");if(status)status.textContent=t("journal.unsaved");updateManualSaveButton();}
+async function flushEditor(){clearTimeout(saveTimer);if(!editorDirty)return true;const data=getEditorData();if(!hasEditorContent(data)){editorDirty=false;updateManualSaveButton();return true;}return true;}
 async function persistEditor(showToast=false){const snapshot=getEditorData(),revision=editorRevision;const operation=saveQueue.catch(()=>{}).then(async()=>{const record=await saveEntry(snapshot);selectedEntry=record;await refresh();if(editorRevision===revision)editorDirty=false;if(showToast)toast("Your entry has been saved.");return record;});saveQueue=operation;return operation;}
-async function saveCurrentEntry(){clearTimeout(saveTimer);const data=getEditorData();if(!data.date){toast("Please choose a date.");return;}if(!hasEditorContent(data)){toast("Add a thought, mood, photo or reflection before publishing.");return;}try{selectedEntry={...selectedEntry,status:"published"};editorDirty=true;editorRevision++;await persistEditor(true);go("journal");}catch(e){toast("Save failed: "+e.message);}}
+async function saveCurrentEntry(){clearTimeout(saveTimer);const data=getEditorData();if(!data.date){toast("Please choose a date.");return;}if(!hasEditorContent(data)){toast("Add a thought, mood, photo or reflection before publishing.");return;}try{selectedEntry={...selectedEntry,status:"published"};editorDirty=true;editorRevision++;await persistEditor(false);await saveAllStores();editorDirty=false;updateManualSaveButton();toast("Đã lưu thành công.");go("journal");}catch(e){updateManualSaveButton("error");toast("Lưu thất bại – Thử lại: "+e.message);}}
 function filterJournal(){const q=$("#journalSearch").value.trim().toLowerCase(),sort=$("#journalSort").value,from=$("#journalFrom").value,to=$("#journalTo").value,month=$("#journalMonth").value,year=$("#journalYear").value,category=$("#journalCategory").value,mood=$("#journalMood").value,tag=$("#journalTag").value.trim().toLowerCase(),favorites=$("#journalFavorites").checked;let list=entries.filter(e=>[e.title,plainText(e.content),e.category,...(e.tags||[]),Object.values(e.reflection||{}).join(" ")].join(" ").toLowerCase().includes(q)&&(!from||e.date>=from)&&(!to||e.date<=to)&&(!month||e.date.startsWith(month))&&(!year||e.date.startsWith(year))&&(!category||e.category===category)&&(!mood||e.mood===mood)&&(!tag||(e.tags||[]).some(item=>item.toLowerCase().includes(tag)))&&(!favorites||e.favorite));if(sort==="old")list=list.slice().sort((a,b)=>a.date.localeCompare(b.date));else list=list.slice().sort((a,b)=>sort==="fav"?(Number(b.favorite)-Number(a.favorite)||b.date.localeCompare(a.date)):b.date.localeCompare(a.date));$("#journalList").innerHTML=list.length?list.map(e=>entryRow(e,q,true)).join(""):empty("No matching entries","Try changing your search or filters.");localizeDOM($("#journalList"));$("#journalList").querySelectorAll("[data-entry]").forEach(el=>el.addEventListener("click",()=>openEditor(el.dataset.entry)));$$("#journalList [data-select-entry]").forEach(el=>{el.addEventListener("click",event=>event.stopPropagation());el.addEventListener("change",()=>{if(el.checked)selectedEntryIds.add(el.dataset.selectEntry);else selectedEntryIds.delete(el.dataset.selectEntry);$("#selectedEntryCount").textContent=t("journal.selected",{count:selectedEntryIds.size});});});}
 function filterAlbumView(){const selected=$("#albumFilter").value;$$(".photo-item").forEach(el=>el.hidden=!!selected&&el.dataset.albumId!==selected);}
 function enhanceEditor(entry){const textarea=$("#entryContent"),content=document.createElement("div");content.id="entryContent";content.className="rich-editor";content.contentEditable="true";content.setAttribute("role","textbox");content.setAttribute("aria-label",t("editor.contentAriaLabel"));content.setAttribute("aria-multiline","true");content.innerHTML=renderRichText(textarea.value);textarea.replaceWith(content);$(".format-toolbar").innerHTML=`<button class="btn" data-command="bold" type="button"><b>B</b></button><button class="btn" data-command="italic" type="button"><i>I</i></button><button class="btn" data-command="underline" type="button"><u>U</u></button><button class="btn" data-command="formatBlock" data-value="H2" type="button">Heading</button><button class="btn" data-command="insertUnorderedList" type="button">• List</button><button class="btn" data-command="insertOrderedList" type="button">1. List</button><button class="btn" data-command="formatBlock" data-value="BLOCKQUOTE" type="button">Quote</button><button class="btn" data-command="justifyLeft" type="button">Left</button><button class="btn" data-command="justifyCenter" type="button">Center</button><button class="btn" id="insertPhotoBtn" type="button">Image</button><button class="btn" id="focusMode" type="button">Distraction-free</button>`;const stamps=document.createElement("div");stamps.className="entry-stamps";stamps.textContent=t("editor.created",{date:entry.createdAt?new Date(entry.createdAt).toLocaleString(locale()):t("editor.createdNow"),updated:entry.updatedAt?new Date(entry.updatedAt).toLocaleString(locale()):t("editor.notSavedYet")});$(".editor-title").insertAdjacentElement("afterend",stamps);$("#saveStatus").textContent=entry.id&&entry.updatedAt?(entry.status==="draft"?t("journal.draftSaved"):t("journal.saved")):t("journal.notSaved");$("#saveEntryBtn").textContent=entry.status==="draft"||!entry.id?t("journal.publish"):t("journal.saveChanges");const stats=document.createElement("div");stats.id="writingStats";stats.className="writing-stats";content.insertAdjacentElement("afterend",stats);updateWritingStats();}
@@ -237,7 +237,7 @@ function showGoalModal(){const m=showModal(`<h2>Plant a new goal</h2><div class=
 function showLetterModal(existing=null){const allowPast=existing&&existing.openDate<=todayISO(),m=showModal(`<h2>${existing?"Edit letter":"A letter to future me"}</h2><div class="field"><label>LETTER TITLE</label><input id="letterTitle" placeholder="To the person I'll become…" value="${safe(existing?.title||"")}"></div><div class="field"><label>OPENING DATE</label><input id="letterDate" type="date" ${allowPast?"":`min="${todayISO()}"`} value="${safe(existing?.openDate||"")}"></div><div class="field"><label>YOUR LETTER</label><textarea id="letterContent" style="min-height:170px" placeholder="Dear future me…">${safe(existing?.content||"")}</textarea></div><div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn btn-primary" id="saveLetter">${existing?"Save changes":"Seal this letter"}</button></div>`);m.querySelector("#saveLetter").onclick=async()=>{const title=m.querySelector("#letterTitle").value.trim(),openDate=m.querySelector("#letterDate").value,content=m.querySelector("#letterContent").value;if(!title||!openDate||!content.trim())return toast("Please complete all letter fields.");if(!validISODate(openDate)||(!allowPast&&openDate<todayISO()))return toast("Choose a valid opening date.");try{await put("letters",{...existing,id:existing?.id||uid(),title,openDate,content,createdAt:existing?.createdAt||Date.now()});m.remove();await refresh();render();toast(existing?"Letter updated.":"Your letter has been sealed.");}catch(error){toast("Could not save letter: "+error.message);}};}
 function toggleTheme(){setTheme(document.documentElement.dataset.theme==="pink"?"blue":document.documentElement.dataset.theme==="blue"?"dark":"pink");if(currentPage==="settings")render();}
 let reminderInterval=null;
-function configureReminder(){clearInterval(reminderInterval);const prefs=getPreferences();if(!prefs.reminderEnabled||!("Notification"in window)||Notification.permission!=="granted")return;reminderInterval=setInterval(()=>{const now=new Date(),today=todayISO(),time=`${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`;if(time>=prefs.reminderTime&&localStorage.getItem("moments-reminder-date")!==today){new Notification(t("settings.notificationTitle"),{body:t("settings.notificationBody")});localStorage.setItem("moments-reminder-date",today);}},30000);}
+function configureReminder(){clearTimeout(reminderInterval);const prefs=getPreferences();if(!prefs.reminderEnabled||!("Notification"in window)||Notification.permission!=="granted")return;const check=()=>{const now=new Date(),today=todayISO(),time=`${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`;if(time>=prefs.reminderTime&&localStorage.getItem("moments-reminder-date")!==today){new Notification(t("settings.notificationTitle"),{body:t("settings.notificationBody")});localStorage.setItem("moments-reminder-date",today);}reminderInterval=setTimeout(check,30000);};reminderInterval=setTimeout(check,30000);}
 async function saveWritingPreferences(){try{let reminderEnabled=$("#reminderEnabled").checked;if(reminderEnabled){if(!("Notification"in window))throw new Error("Notifications are not supported in this browser.");const permission=await Notification.requestPermission();if(permission!=="granted")throw new Error("Notification permission was not granted.");}const prefs=setPreferences({fontScale:Number($("#fontSize").value),dailyPrompt:$("#dailyPromptEnabled").checked,reminderEnabled,reminderTime:$("#reminderTime").value});configureReminder();render();toast("Writing preferences saved.");}catch(error){toast("Could not save preferences: "+error.message);}}
 async function updateStorageInfo(){const target=$("#storageUsage");if(!target)return;try{if(!navigator.storage?.estimate){target.textContent=t("settings.storageUnavailable");return;}const estimate=await navigator.storage.estimate(),format=value=>{if(!Number.isFinite(value))return t("settings.unknown");const units=["B","KB","MB","GB"];let size=value,index=0;while(size>=1024&&index<units.length-1){size/=1024;index++;}return`${size.toLocaleString(locale(),{maximumFractionDigits:index?1:0})} ${units[index]}`;};target.textContent=t("settings.storageUsage",{usage:format(estimate.usage),quota:format(estimate.quota)});}catch(error){target.textContent=t("settings.storageError",{message:error.message});}}
 async function resetAllData(){if(!ask("Permanently delete all entries, images, goals, letters, albums and milestones from this browser? Export a backup first if you may need this data."))return;try{await replaceAll({entries:[],photos:[],goals:[],letters:[],albums:[{id:"default",name:"Everyday",createdAt:Date.now()}],milestones:[]});configureReminder();await refresh();go("dashboard");toast("All local journal data was deleted.");}catch(error){toast("Could not delete all data: "+error.message);}}
@@ -308,6 +308,48 @@ function showAuthGate(){
   };
 }
 
+function updateManualSaveButton(state){
+  const button=$("#manualSaveButton");
+  if(!button)return;
+  const dirty=editorDirty||hasDirtyChanges();
+  const label=button.querySelector(".manual-save-label");
+  if(state==="loading"){button.dataset.saveState="loading";button.disabled=true;label.textContent="Đang lưu...";}
+  else if(state==="error"){button.dataset.saveState="error";button.disabled=false;label.textContent="Lưu thất bại – Thử lại";}
+  else if(state==="success"){button.dataset.saveState="success";button.disabled=false;label.textContent="Đã lưu thành công";}
+  else if(dirty){button.dataset.saveState="dirty";button.disabled=false;label.textContent="Có thay đổi chưa lưu";}
+  else{button.dataset.saveState="saved";button.disabled=false;label.textContent="Đã lưu";}
+  button.classList.toggle("has-unsaved",dirty);
+  const status=$("#syncStatus");
+  if(status){status.textContent=dirty?"Có thay đổi chưa lưu":"Đã đồng bộ";status.dataset.status=dirty?"dirty":"synced";}
+}
+
+async function saveManually(){
+  const button=$("#manualSaveButton");
+  if(button?.disabled)return;
+  updateManualSaveButton("loading");
+  try{
+    if($("#entryContent")&&editorDirty){
+      const data=getEditorData();
+      if(!data.date)throw new Error("Please choose a date.");
+      await persistEditor(false);
+    }
+    await saveAllStores();
+    editorDirty=false;
+    updateManualSaveButton("success");
+    toast("Đã lưu thành công.");
+  }catch(error){
+    updateManualSaveButton("error");
+    toast("Lưu thất bại – Thử lại: "+error.message);
+  }
+}
+
+window.addEventListener("beforeunload",event=>{
+  if(editorDirty||hasDirtyChanges()){
+    event.preventDefault();
+    event.returnValue="";
+  }
+});
+
 let unsubscribeStore=[];
 function startRealtimeSync(){
   unsubscribeStore.forEach(unsubscribe=>unsubscribe());
@@ -329,17 +371,12 @@ async function startAuthenticatedApp(user){
   setPreferences(getPreferences());
   configureReminder();
   await applyCloudPreferences();
-  const migration=await migrateLocalData();
   await refresh();
   startRealtimeSync();
   go("dashboard");
   const status=$("#syncStatus");
   if(status){status.textContent="Đã đồng bộ";status.dataset.status="synced";}
-  if(migration.migrated){
-    const total=Object.values(migration.counts).reduce((sum,value)=>sum+value,0);
-    toast(total?`Đã chuyển ${total} mục dữ liệu cũ lên đám mây.`:"Đã kết nối với đám mây.");
-  }
-  window.addEventListener("online",()=>{flushPendingQueue();if(status){status.textContent="Đã đồng bộ";status.dataset.status="synced";}});
+  window.addEventListener("online",()=>{if(status){status.textContent=hasDirtyChanges()?"Có thay đổi chưa lưu":"Đã đồng bộ";status.dataset.status=hasDirtyChanges()?"dirty":"synced";}});
   window.addEventListener("offline",()=>{if(status){status.textContent="Ngoại tuyến";status.dataset.status="offline";}});
   const avatar=$(".avatar");if(avatar){avatar.textContent=(user.displayName||user.email||"M").trim().charAt(0).toUpperCase();avatar.title=user.email||"Tài khoản";avatar.onclick=async()=>{if(confirm("Đăng xuất khỏi MOMENTS?"))await logout();};}
   const storageNote=document.querySelector(".storage-note span");
@@ -348,6 +385,8 @@ async function startAuthenticatedApp(user){
 
 async function begin(){
   await initializeAuth();
+  $("#manualSaveButton")?.addEventListener("click",saveManually);
+  updateManualSaveButton();
   observeAuth(async user=>{
     if(!user){
       unsubscribeStore.forEach(unsubscribe=>unsubscribe());
