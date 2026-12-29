@@ -1,0 +1,96 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "users": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid == $uid || auth.token.admin === true)",
+        ".write": "auth != null && auth.uid == $uid",
+        ".validate": "newData.hasChildren(['email'])",
+        "email": { ".validate": "newData.isString()" },
+        "displayName": { ".validate": "newData.isString()" },
+        "createdAt": { ".validate": "newData.isNumber()" },
+        "settings": { ".validate": true }
+      }
+    },
+    "journals": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        "$entryId": {
+          ".validate": "newData.hasChildren(['id','date','title','content','createdAt','updatedAt'])",
+          "id": { ".validate": "newData.isString()" },
+          "date": { ".validate": "newData.isString() && newData.val().matches(/^\\d{4}-\\d{2}-\\d{2}$/)" },
+          "title": { ".validate": "newData.isString()" },
+          "content": { ".validate": "newData.isString()" },
+          "mood": { ".validate": "newData.isString()" },
+          "tags": { ".validate": "newData.hasChildren() || newData.val() == null" },
+          "category": { ".validate": "newData.isString()" },
+          "favorite": { ".validate": "newData.isBoolean()" },
+          "photoIds": { ".validate": "newData.hasChildren() || newData.val() == null" },
+          "reflection": { ".validate": true },
+          "status": { ".validate": "newData.isString()" },
+          "createdAt": { ".validate": "newData.isNumber()" },
+          "updatedAt": { ".validate": "newData.isNumber()" },
+          "$other": { ".validate": true }
+        }
+      }
+    },
+    "photos": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        "$photoId": {
+          ".validate": "newData.hasChildren(['id','name','createdAt'])",
+          "id": { ".validate": "newData.isString()" },
+          "name": { ".validate": "newData.isString()" },
+          "type": { ".validate": "newData.isString()" },
+          "blob": { ".validate": "newData.isString() || newData.val() == null" },
+          "thumbnailBlob": { ".validate": "newData.isString() || newData.val() == null" },
+          "createdAt": { ".validate": "newData.isNumber()" },
+          "$other": { ".validate": true }
+        }
+      }
+    },
+    "goals": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        "$goalId": { ".validate": "newData.hasChildren(['id','title','createdAt'])" }
+      }
+    },
+    "letters": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        "$letterId": { ".validate": "newData.hasChildren(['id','title','openDate','content','createdAt'])" }
+      }
+    },
+    "albums": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        "$albumId": { ".validate": "newData.hasChildren(['id','name','createdAt'])" }
+      }
+    },
+    "milestones": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid",
+        "$milestoneId": { ".validate": "newData.hasChildren(['id','title','date','createdAt','updatedAt'])" }
+      }
+    },
+    "preferences": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid"
+      }
+    },
+    "metadata": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid"
+      }
+    }
+  }
+}
